@@ -21,7 +21,7 @@ This module turns AI calls into enterprise application features. You will build 
 
 - .NET 10 SDK
 - Git
-- At least one chat model provider: OpenAI, Azure OpenAI, or Ollama
+- At least one chat model provider: Groq, OpenAI, Azure OpenAI, or Ollama
 - A second provider for fallback labs
 
 Each lab states which provider it uses and how to configure it.
