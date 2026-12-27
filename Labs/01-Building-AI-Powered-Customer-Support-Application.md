@@ -2,30 +2,45 @@
 
 ## 1. Context
 
-Northwind Retail customers ask about orders such as `ORD-1001`. A support API can look up the order, send the facts to a model, and return a short answer.
+Northwind Retail customers ask about orders such as `ORD-1001`. A support API looks up the live order in SQL Server, sends those facts to a model, and returns a short answer. Contoso Cafe has a second order, `ORD-1002`.
 
-This lab builds that first support application. The controller owns the business data. `IChatClient` owns the model call. Groq, OpenAI, or Ollama can supply the model.
+This lab builds that first support application. The controller owns HTTP validation. SQL Server owns the business data. `IChatClient` owns the model call. Groq, OpenAI, or Ollama can supply the model.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `SupportApi`.
+Create a .NET 10 Web API named `SupportApi` that listens on `http://localhost:5400`.
 
-When the API is running, `POST /api/support` with a question about `ORD-1001` must return HTTP 200, order total `32.08`, and a non-empty answer.
+When the API is running:
+
+- `POST /api/support` for `ORD-1001` returns HTTP 200, total `32.08`, and a non-empty answer
+- The same endpoint for Contoso Cafe order `ORD-1002` returns HTTP 200 and total `12.50`
+- An empty question returns HTTP 400
+- Unknown order `ORD-9999` returns HTTP 404
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
+- Docker Desktop
 - A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
 - PowerShell or another terminal
-- `curl.exe` or another HTTP client
+- `curl.exe`
 
 ```powershell
 dotnet --version
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker start learnpath-sql
 docker start learnpath-ollama
+$env:GROQ_API_KEY = "<your-groq-key>"
 ```
 
-This lab is self-contained.
+If a container does not exist yet:
+
+```powershell
+docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
+docker exec learnpath-ollama ollama pull llama3.2:1b
+```
+
+This lab is self-contained. Wait until SQL Server accepts connections on port `1433`.
 
 ## 4. Step-by-Step Practice
 
@@ -41,9 +56,90 @@ Remove-Item .\Controllers\WeatherForecastController.cs
 Remove-Item .\SupportApi.http
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
-### Step 2 – Register IChatClient
+### Step 2 – Create the order store
+
+Create `Services\OrderStore.cs`:
+
+```csharp
+using Microsoft.Data.SqlClient;
+
+namespace SupportApi.Services;
+
+public sealed record OrderFact(string OrderId, string CustomerName, string Status, decimal Total, string Warehouse);
+
+public sealed class OrderStore
+{
+    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
+    private const string Database = "Server=localhost,1433;Database=NorthwindApp07_01;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
+
+    public async Task InitializeAsync()
+    {
+        await WaitForSqlAsync();
+        await using (SqlConnection master = new(Master))
+        {
+            await master.OpenAsync();
+            await using SqlCommand createDb = new("IF DB_ID('NorthwindApp07_01') IS NULL CREATE DATABASE [NorthwindApp07_01];", master);
+            await createDb.ExecuteNonQueryAsync();
+        }
+
+        await using SqlConnection sql = new(Database);
+        await sql.OpenAsync();
+        await using SqlCommand seed = new("""
+            IF OBJECT_ID('dbo.Orders') IS NULL
+            CREATE TABLE dbo.Orders (
+                OrderId nvarchar(20) PRIMARY KEY,
+                CustomerName nvarchar(80) NOT NULL,
+                Status nvarchar(40) NOT NULL,
+                Total decimal(10,2) NOT NULL,
+                Warehouse nvarchar(20) NOT NULL);
+            DELETE FROM dbo.Orders;
+            INSERT INTO dbo.Orders (OrderId, CustomerName, Status, Total, Warehouse) VALUES
+            ('ORD-1001', 'Northwind Retail', 'Completed', 32.08, 'WH-NORTH'),
+            ('ORD-1002', 'Contoso Cafe', 'Processing', 12.50, 'WH-NORTH');
+            """, sql);
+        await seed.ExecuteNonQueryAsync();
+    }
+
+    public async Task<OrderFact?> FindAsync(string orderId)
+    {
+        await using SqlConnection sql = new(Database);
+        await sql.OpenAsync();
+        await using SqlCommand command = new("SELECT OrderId, CustomerName, Status, Total, Warehouse FROM dbo.Orders WHERE OrderId = @id", sql);
+        command.Parameters.AddWithValue("@id", orderId);
+        await using SqlDataReader reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync())
+        {
+            return null;
+        }
+
+        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetDecimal(3), reader.GetString(4));
+    }
+
+    private static async Task WaitForSqlAsync()
+    {
+        for (int attempt = 0; attempt < 30; attempt++)
+        {
+            try
+            {
+                await using SqlConnection connection = new(Master);
+                await connection.OpenAsync();
+                return;
+            }
+            catch (SqlException)
+            {
+                await Task.Delay(1000);
+            }
+        }
+
+        throw new InvalidOperationException("SQL Server did not accept connections on localhost,1433.");
+    }
+}
+```
+
+### Step 3 – Register services
 
 Replace `Program.cs`:
 
@@ -52,12 +148,15 @@ using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Chat;
+using SupportApi.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddControllers();
+builder.Services.AddSingleton<OrderStore>();
 builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
 
 var app = builder.Build();
+await app.Services.GetRequiredService<OrderStore>().InitializeAsync();
 app.MapControllers();
 app.Run();
 
@@ -87,14 +186,14 @@ static IChatClient CreateChatClient()
 }
 ```
 
-### Step 3 – Create the support endpoint
+### Step 4 – Create the support endpoint
 
 Create `Models\SupportRequest.cs`:
 
 ```csharp
 namespace SupportApi.Models;
 
-public sealed record SupportRequest(string Question);
+public sealed record SupportRequest(string OrderId, string Question);
 ```
 
 Create `Controllers\SupportController.cs`:
@@ -103,12 +202,13 @@ Create `Controllers\SupportController.cs`:
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.AI;
 using SupportApi.Models;
+using SupportApi.Services;
 
 namespace SupportApi.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class SupportController(IChatClient chatClient) : ControllerBase
+public class SupportController(OrderStore store, IChatClient chatClient) : ControllerBase
 {
     [HttpPost]
     public async Task<IActionResult> Post(SupportRequest request, CancellationToken cancellationToken)
@@ -118,25 +218,39 @@ public class SupportController(IChatClient chatClient) : ControllerBase
             return BadRequest(new { message = "Question is required." });
         }
 
+        if (string.IsNullOrWhiteSpace(request.OrderId))
+        {
+            return BadRequest(new { message = "OrderId is required." });
+        }
+
+        OrderFact? order = await store.FindAsync(request.OrderId.Trim());
+        if (order is null)
+        {
+            return NotFound(new { message = $"Order {request.OrderId} was not found." });
+        }
+
         string prompt = $"""
             You are a Northwind Retail support agent.
-            Order ORD-1001 belongs to Northwind Retail, status Completed, total 32.08.
-            Answer the customer in two sentences.
+            Order {order.OrderId} belongs to {order.CustomerName}, status {order.Status}, total {order.Total:0.00}, warehouse {order.Warehouse}.
+            Answer the customer in two sentences. Copy the order id and total exactly.
             Question: {request.Question}
             """;
 
         ChatResponse response = await chatClient.GetResponseAsync(prompt, cancellationToken: cancellationToken);
         return Ok(new
         {
-            orderId = "ORD-1001",
-            total = 32.08m,
+            orderId = order.OrderId,
+            customerName = order.CustomerName,
+            status = order.Status,
+            total = order.Total,
+            warehouse = order.Warehouse,
             answer = response.Text
         });
     }
 }
 ```
 
-### Step 4 – Build
+### Step 5 – Build
 
 ```powershell
 dotnet build
@@ -148,29 +262,59 @@ dotnet build
 dotnet run --urls http://localhost:5400
 ```
 
-Create `support.json`:
+Wait until the API is listening. In a second terminal:
+
+```powershell
+cd C:\LearnPath\Module07\Lab01\SupportApi
+```
+
+Create `support-1001.json`:
 
 ```json
-{ "question": "What is the status and total of my order ORD-1001?" }
+{ "orderId": "ORD-1001", "question": "What is the status and total of my order ORD-1001?" }
+```
+
+Create `support-1002.json`:
+
+```json
+{ "orderId": "ORD-1002", "question": "Has Contoso Cafe order ORD-1002 shipped from WH-NORTH?" }
+```
+
+Create `empty.json`:
+
+```json
+{ "orderId": "ORD-1001", "question": "   " }
+```
+
+Create `unknown.json`:
+
+```json
+{ "orderId": "ORD-9999", "question": "What is the total of ORD-9999?" }
 ```
 
 ```powershell
-curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@support.json"
+curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@support-1001.json"
+curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@support-1002.json"
+curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@empty.json"
+curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@unknown.json"
 ```
 
 ## 6. Expected Output
 
-The answer text varies. The response must look similar to:
+The answer text varies. The `ORD-1001` response must look similar to:
 
 ```text
 HTTP/1.1 200 OK
 
-{"orderId":"ORD-1001","total":32.08,"answer":"ORD-1001 is Completed and totals 32.08."}
+{"orderId":"ORD-1001","customerName":"Northwind Retail","status":"Completed","total":32.08,"warehouse":"WH-NORTH","answer":"ORD-1001 is Completed and totals 32.08."}
 ```
+
+The `ORD-1002` response must return HTTP 200, customer `Contoso Cafe`, and total `12.50`. The empty question must return HTTP 400. Unknown order `ORD-9999` must return HTTP 404.
 
 ## 7. Verification
 
-1. Confirm the support response returns 200, total `32.08`, and a non-empty answer.
-2. Send an empty question and confirm HTTP 400.
-3. Confirm the prompt includes the known order facts.
-4. Confirm a hosted key is not stored in source files.
+1. Confirm the `ORD-1001` response returns 200, total `32.08`, warehouse `WH-NORTH`, and a non-empty answer.
+2. Confirm the Contoso Cafe `ORD-1002` response returns 200 and total `12.50`.
+3. Confirm the empty question returns HTTP 400.
+4. Confirm unknown order `ORD-9999` returns HTTP 404.
+5. Confirm a hosted key is not stored in source files.
