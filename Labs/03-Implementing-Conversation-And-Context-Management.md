@@ -2,371 +2,498 @@
 
 ## 1. Context
 
-Support conversations need both chat history and business context. History remembers what the customer already said. Context injects live SQL Server facts such as `ORD-1001` and total `32.08` so the model does not invent them.
+In a support chat, the customer says *"and when does it arrive?"*. To answer, the application must know what "it" is. Everything the model can see for one answer is called its **context**.
 
-This lab stores conversation turns in Redis and always adds the current order facts as a system message. Contoso Cafe uses a second conversation for `ORD-1002`.
+The context has several sources, and **your code decides** what goes in:
+
+```text
+system rules + customer facts + important notes + last messages + new question
+```
+
+> **Concept – packing a small suitcase.** The context window is a suitcase with limited space. You cannot take the whole house. You pack what you need for *this* trip. **Context management** is good packing.
+
+Module 06, Lab 10 shows how chat history works. This lab is about the next question: **what** should be in the context?
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `SupportConversationApi` that listens on `http://localhost:5402`.
-
-When the API is running:
-
-- Two turns in conversation `S-100` for `ORD-1001` both return non-empty replies
-- A Contoso Cafe turn in conversation `S-200` for `ORD-1002` returns a non-empty reply
-- `GET /api/conversations/S-100` returns the stored turns, including `ORD-1001`
-- An empty message returns HTTP 400
-- Unknown conversation `S-999` returns HTTP 404
-- Unknown order `ORD-9999` returns HTTP 404
+- See how a follow-up question depends on context.
+- Choose only the facts that matter for a question.
+- Keep important notes outside the chat history.
+- Pack the context with a fixed token budget.
+- Notice when the topic changes.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe`
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-redis
-docker start learnpath-ollama
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
-docker run -d --name learnpath-redis -p 6379:6379 redis:7
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-This lab is self-contained. Wait until SQL Server accepts connections on port `1433`.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module07\Lab03
 cd C:\LearnPath\Module07\Lab03
-dotnet new webapi -n SupportConversationApi -f net10.0 --use-controllers
-cd SupportConversationApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\SupportConversationApi.http
+dotnet new console -n ContextManagement -f net10.0
+cd ContextManagement
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
-dotnet add package StackExchange.Redis --version 2.8.16
 ```
 
-### Step 2 – Create the order store and Redis conversation store
-
-Create `Services\OrderStore.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-using Microsoft.Data.SqlClient;
-
-namespace SupportConversationApi.Services;
-
-public sealed record OrderFact(string OrderId, string CustomerName, string Status, decimal Total, string Warehouse);
-
-public sealed class OrderStore
-{
-    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Database = "Server=localhost,1433;Database=NorthwindApp07_03;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-
-    public async Task InitializeAsync()
-    {
-        await WaitForSqlAsync();
-        await using (SqlConnection master = new(Master))
-        {
-            await master.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindApp07_03') IS NULL CREATE DATABASE [NorthwindApp07_03];", master);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection sql = new(Database);
-        await sql.OpenAsync();
-        await using SqlCommand seed = new("""
-            IF OBJECT_ID('dbo.Orders') IS NULL
-            CREATE TABLE dbo.Orders (
-                OrderId nvarchar(20) PRIMARY KEY,
-                CustomerName nvarchar(80) NOT NULL,
-                Status nvarchar(40) NOT NULL,
-                Total decimal(10,2) NOT NULL,
-                Warehouse nvarchar(20) NOT NULL);
-            DELETE FROM dbo.Orders;
-            INSERT INTO dbo.Orders (OrderId, CustomerName, Status, Total, Warehouse) VALUES
-            ('ORD-1001', 'Northwind Retail', 'Completed', 32.08, 'WH-NORTH'),
-            ('ORD-1002', 'Contoso Cafe', 'Processing', 12.50, 'WH-NORTH');
-            """, sql);
-        await seed.ExecuteNonQueryAsync();
-    }
-
-    public async Task<OrderFact?> FindAsync(string orderId)
-    {
-        await using SqlConnection sql = new(Database);
-        await sql.OpenAsync();
-        await using SqlCommand command = new("SELECT OrderId, CustomerName, Status, Total, Warehouse FROM dbo.Orders WHERE OrderId = @id", sql);
-        command.Parameters.AddWithValue("@id", orderId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
-        {
-            return null;
-        }
-
-        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetDecimal(3), reader.GetString(4));
-    }
-
-    private static async Task WaitForSqlAsync()
-    {
-        for (int attempt = 0; attempt < 30; attempt++)
-        {
-            try
-            {
-                await using SqlConnection connection = new(Master);
-                await connection.OpenAsync();
-                return;
-            }
-            catch (SqlException)
-            {
-                await Task.Delay(1000);
-            }
-        }
-
-        throw new InvalidOperationException("SQL Server did not accept connections on localhost,1433.");
-    }
-}
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-Create `Services\ConversationStore.cs`:
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
 
-```csharp
-using System.Text.Json;
-using Microsoft.Extensions.AI;
-using StackExchange.Redis;
-
-namespace SupportConversationApi.Services;
-
-public sealed record StoredTurn(string Role, string Text);
-
-public sealed class ConversationStore
-{
-    private readonly IDatabase _redis = ConnectionMultiplexer.Connect("localhost:6379").GetDatabase();
-
-    public async Task<List<ChatMessage>?> GetAsync(string conversationId)
-    {
-        RedisValue value = await _redis.StringGetAsync(Key(conversationId));
-        if (value.IsNullOrEmpty)
-        {
-            return null;
-        }
-
-        List<StoredTurn> turns = JsonSerializer.Deserialize<List<StoredTurn>>(value.ToString()) ?? [];
-        return turns.Select(turn => new ChatMessage(new ChatRole(turn.Role), turn.Text)).ToList();
-    }
-
-    public async Task SaveAsync(string conversationId, List<ChatMessage> history)
-    {
-        List<StoredTurn> turns = history.Select(message => new StoredTurn(message.Role.Value, message.Text ?? string.Empty)).ToList();
-        await _redis.StringSetAsync(Key(conversationId), JsonSerializer.Serialize(turns));
-    }
-
-    public async Task ClearLabKeysAsync()
-    {
-        await _redis.KeyDeleteAsync(Key("S-100"));
-        await _redis.KeyDeleteAsync(Key("S-200"));
-    }
-
-    private static string Key(string conversationId) => $"learnpath:module07:lab03:{conversationId}";
-}
-```
-
-### Step 3 – Register services
-
-Replace `Program.cs`:
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
-using SupportConversationApi.Services;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<ConversationStore>();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-
-var app = builder.Build();
-await app.Services.GetRequiredService<OrderStore>().InitializeAsync();
-await app.Services.GetRequiredService<ConversationStore>().ClearLabKeysAsync();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
-}
-```
-
-### Step 4 – Create the controller
-
-Create `Models\MessageRequest.cs`:
-
-```csharp
-namespace SupportConversationApi.Models;
-
-public sealed record MessageRequest(string OrderId, string Text);
-```
-
-Create `Controllers\ConversationsController.cs`:
-
-```csharp
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.AI;
-using SupportConversationApi.Models;
-using SupportConversationApi.Services;
-
-namespace SupportConversationApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class ConversationsController(ConversationStore store, OrderStore orders, IChatClient chatClient) : ControllerBase
-{
-    [HttpPost("{conversationId}/messages")]
-    public async Task<IActionResult> Post(string conversationId, MessageRequest request, CancellationToken cancellationToken)
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
     {
-        if (string.IsNullOrWhiteSpace(request.Text))
+        Provider = provider;
+        OpenAIClientOptions options = new()
         {
-            return BadRequest(new { message = "Text is required." });
-        }
-
-        OrderFact? order = await orders.FindAsync((request.OrderId ?? string.Empty).Trim());
-        if (order is null)
-        {
-            return NotFound(new { message = $"Order {request.OrderId} was not found." });
-        }
-
-        List<ChatMessage> history = await store.GetAsync(conversationId) ??
-        [
-            new ChatMessage(ChatRole.System,
-                $"Northwind Retail context: {order.OrderId}, customer {order.CustomerName}, status {order.Status}, total {order.Total:0.00}, warehouse {order.Warehouse}.")
-        ];
-
-        history.Add(new ChatMessage(ChatRole.User, request.Text));
-        ChatResponse response = await chatClient.GetResponseAsync(history, cancellationToken: cancellationToken);
-        history.Add(new ChatMessage(ChatRole.Assistant, response.Text ?? string.Empty));
-        await store.SaveAsync(conversationId, history);
-        return Ok(new { conversationId, orderId = order.OrderId, reply = response.Text, messageCount = history.Count });
-    }
-
-    [HttpGet("{conversationId}")]
-    public async Task<IActionResult> Get(string conversationId)
-    {
-        List<ChatMessage>? history = await store.GetAsync(conversationId);
-        if (history is null)
-        {
-            return NotFound(new { message = $"Conversation {conversationId} was not found." });
-        }
-
-        return Ok(history.Select(message => new { role = message.Role.Value, text = message.Text }));
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
     }
 }
 ```
 
-### Step 5 – Build
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
+
+### Step 2 – What does "it" mean?
+
+> **Concept – rewriting the question.** Often you must search a database *before* you ask the model. "When does it arrive?" is useless for a search. So first let the model turn the question into a complete one.
+
+**Create:** `FollowUp.cs`
+
+```csharp
+public static class FollowUp
+{
+    public static async Task RunAsync()
+    {
+        const string chat = """
+            Customer: I ordered a blue mug, order ORD-1001.
+            Agent: Thank you. I see order ORD-1001.
+            """;
+
+        foreach (string question in new[] { "When does it arrive?", "Can I still change the colour?" })
+        {
+            string rewritten = await Ai.AskAsync($"""
+                Rewrite the last customer question so that it can be understood without the chat.
+                Include the order number and the product. Do not answer it. Reply with the question only.
+
+                Chat:
+                {chat}
+                Last question: {question}
+                """, maxTokens: 60);
+            Console.WriteLine($"original : {question}\nrewritten: {rewritten}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await FollowUp.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+original : When does it arrive?
+rewritten: When does the blue mug, order number ORD-1001, arrive?
+
+original : Can I still change the colour?
+rewritten: Can I still change the colour for my order with order number ORD-1001, which is a blue mug?
+```
+
+The rewritten question contains everything that a search needs.
+
+### Step 3 – Only the facts that matter
+
+> **Concept.** More context is not better. Irrelevant facts cost tokens and can distract the model. Choose the facts by topic first.
+
+**Create:** `RelevantFacts.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+
+public static class RelevantFacts
+{
+    private static readonly (string[] Words, string Fact)[] Facts =
+    [
+        (["arrive", "delivery", "parcel"], "Order ORD-1001 arrives on Friday."),
+        (["pay", "invoice", "charged"], "Order ORD-1001 was paid by card on Monday."),
+        (["return", "refund"], "Returns are possible within 14 days."),
+        (["open", "shop"], "The shop is open from 9 to 18."),
+        (["wash", "clean"], "The blue mug can go in the dishwasher.")
+    ];
+
+    public static async Task RunAsync()
+    {
+        foreach (string question in new[] { "When will my parcel arrive?", "Can I clean the mug in the dishwasher?" })
+        {
+            string all = string.Join("\n", Facts.Select(f => f.Fact));
+            string some = string.Join("\n", Facts.Where(f => f.Words.Any(w => question.Contains(w, StringComparison.OrdinalIgnoreCase))).Select(f => f.Fact));
+            Console.WriteLine($"Q: {question}");
+            foreach (var (label, facts) in new[] { ("all facts     ", all), ("relevant facts", some) })
+            {
+                ChatResponse r = await Ai.Chat.GetResponseAsync($"Answer in one short sentence with these facts:\n{facts}\n\nQuestion: {question}", Ai.Options(maxTokens: 60));
+                Console.WriteLine($"   {label}: {r.Usage?.InputTokenCount,3} tokens -> {r.Text.Trim()}");
+            }
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await RelevantFacts.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Q: When will my parcel arrive?
+   all facts     : 101 tokens -> Your parcel will arrive on Friday.
+   relevant facts:  57 tokens -> Your parcel will arrive on Friday.
+Q: Can I clean the mug in the dishwasher?
+   all facts     : 104 tokens -> Yes, the blue mug can go in the dishwasher as it is dishwasher-safe.
+   relevant facts:  58 tokens -> Yes, you can clean the mug in the dishwasher.
+```
+
+With five facts the difference is small. With 5,000 it decides whether the application works at all. The word list is the simplest possible search. Modules 08 and 09 replace it with a search by meaning.
+
+### Step 4 – Important notes live outside the chat
+
+> **Concept – state.** Some facts must survive the whole conversation, even if old messages are deleted: name, order number, chosen language. Store them in a C# object (the conversation **state**) and add them to each call.
+
+**Create:** `Notes.cs`
+
+```csharp
+using System.Text.RegularExpressions;
+
+public sealed class ConversationState
+{
+    public string? OrderId { get; private set; }
+    public bool HasAllergy { get; private set; }
+
+    public void Read(string message)
+    {
+        Match order = Regex.Match(message, @"ORD-\d{4}");
+        if (order.Success) OrderId = order.Value;                          // a newer number replaces the old one
+        if (message.Contains("allerg", StringComparison.OrdinalIgnoreCase)) HasAllergy = true;
+    }
+
+    public string AsText() => $"Current order: {OrderId ?? "unknown"}. Allergy: {(HasAllergy ? "yes, warn about ingredients" : "not mentioned")}.";
+}
+
+public static class Notes
+{
+    public static async Task RunAsync()
+    {
+        ConversationState state = new();
+        foreach (string message in new[]
+        {
+            "Hi, it is about ORD-1001.",
+            "By the way, I am allergic to nuts.",
+            "Sorry, I meant ORD-1002."
+        })
+        {
+            state.Read(message);
+            Console.WriteLine($"{message,-38} -> {state.AsText()}");
+        }
+
+        const string question = "Which order are we talking about? Answer in one short sentence.";
+        Console.WriteLine("\nWithout notes: " + await Ai.AskAsync(question, maxTokens: 60));
+        Console.WriteLine("With notes   : " + await Ai.AskAsync(question, "Known facts. " + state.AsText(), maxTokens: 60));
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Notes.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+Hi, it is about ORD-1001.              -> Current order: ORD-1001. Allergy: not mentioned.
+By the way, I am allergic to nuts.     -> Current order: ORD-1001. Allergy: yes, warn about ingredients.
+Sorry, I meant ORD-1002.               -> Current order: ORD-1002. Allergy: yes, warn about ingredients.
+
+Without notes: You are referring to the decimal (base-10) order.
+With notes   : We are talking about ORDER-1002.
+```
+
+The second answer needs no chat history at all. One line with the current state is enough.
+
+### Step 5 – Pack with a budget
+
+> **Concept.** Give each source a **priority** and pack from the most important to the least important, until the budget is full. What does not fit is left out **on purpose** and not by accident.
+
+**Create:** `PackContext.cs`
+
+```csharp
+public static class PackContext
+{
+    // About 4 characters per token in English. Good enough for planning.
+    private static int Tokens(string text) => (text.Length + 3) / 4;
+
+    public static Task RunAsync()
+    {
+        (int Priority, string Name, string Text)[] sources =
+        [
+            (1, "rules", "You are a support assistant. Answer in one short sentence."),
+            (1, "question", "When does it arrive?"),
+            (2, "state", "Current order: ORD-1001. Allergy: yes."),
+            (3, "order facts", "Order ORD-1001 arrives on Friday."),
+            (4, "last messages", string.Concat(Enumerable.Repeat("Customer and agent talk about the blue mug. ", 5))),
+            (5, "old messages", string.Concat(Enumerable.Repeat("They talk about the weather and other things. ", 30)))
+        ];
+
+        foreach (int budget in new[] { 40, 100, 1000 })
+        {
+            int used = 0;
+            Console.WriteLine($"Budget {budget} tokens");
+            foreach (var (_, name, text) in sources.OrderBy(s => s.Priority))
+            {
+                bool fits = used + Tokens(text) <= budget;
+                if (fits) used += Tokens(text);
+                Console.WriteLine($"   {(fits ? "in " : "OUT")} {name,-14} {Tokens(text),4}");
+            }
+            Console.WriteLine($"   used {used}\n");
+        }
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await PackContext.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+Budget 40 tokens
+   in  rules            15
+   in  question          5
+   in  state            10
+   in  order facts       9
+   OUT last messages    55
+   OUT old messages    345
+   used 39
+
+Budget 100 tokens
+   in  rules            15
+   in  question          5
+   in  state            10
+   in  order facts       9
+   in  last messages    55
+   OUT old messages    345
+   used 94
+
+Budget 1000 tokens
+   in  rules            15
+   in  question          5
+   in  state            10
+   in  order facts       9
+   in  last messages    55
+   in  old messages    345
+   used 439
+```
+
+With the smallest budget, the rules, the question and the state still fit. The weather talk is the first to go. If even priority 1 does not fit, a real program should report an error.
+
+### Step 6 – A new topic
+
+**Create:** `NewTopic.cs`
+
+```csharp
+public static class NewTopic
+{
+    public static async Task RunAsync()
+    {
+        const string topic = "delivery of a blue mug, order ORD-1001";
+        foreach (string message in new[] { "Will it come before Friday?", "Which tea is good for sleeping?" })
+        {
+            string answer = await Ai.AskAsync($"""
+                Current topic: {topic}
+                New message: {message}
+                Is the new message about the current topic? Reply with Yes or No only.
+                """, maxTokens: 5);
+            bool same = answer.StartsWith("Yes", StringComparison.OrdinalIgnoreCase);
+            Console.WriteLine($"{message,-34} same topic: {(same ? "yes -> keep the context" : "no  -> start with a fresh context")}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "5") await NewTopic.RunAsync();
+```
+
+```powershell
+dotnet run -- 5
+```
+
+Output:
+
+```text
+Will it come before Friday?        same topic: yes -> keep the context
+Which tea is good for sleeping?    same topic: no  -> start with a fresh context
+```
+
+Old context can confuse the answer to a new topic. A fresh start is cheaper and clearer.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5402
-```
-
-Wait until the API is listening. In a second terminal:
+Run every part in order:
 
 ```powershell
-cd C:\LearnPath\Module07\Lab03\SupportConversationApi
+dotnet run
 ```
 
-Create `turn1.json`:
-
-```json
-{ "orderId": "ORD-1001", "text": "Can you check my order?" }
-```
-
-Create `turn2.json`:
-
-```json
-{ "orderId": "ORD-1001", "text": "What is the total?" }
-```
-
-Create `contoso.json`:
-
-```json
-{ "orderId": "ORD-1002", "text": "Has Contoso Cafe order ORD-1002 left WH-NORTH?" }
-```
-
-Create `empty.json`:
-
-```json
-{ "orderId": "ORD-1001", "text": "  " }
-```
-
-Create `unknown-order.json`:
-
-```json
-{ "orderId": "ORD-9999", "text": "What is the total?" }
-```
+Or run one part, for example part 2:
 
 ```powershell
-curl.exe -s -X POST http://localhost:5402/api/conversations/S-100/messages -H "Content-Type: application/json" --data-binary "@turn1.json"
-curl.exe -s -X POST http://localhost:5402/api/conversations/S-100/messages -H "Content-Type: application/json" --data-binary "@turn2.json"
-curl.exe -s http://localhost:5402/api/conversations/S-100
-curl.exe -s -X POST http://localhost:5402/api/conversations/S-200/messages -H "Content-Type: application/json" --data-binary "@contoso.json"
-curl.exe -i -X POST http://localhost:5402/api/conversations/S-100/messages -H "Content-Type: application/json" --data-binary "@empty.json"
-curl.exe -i -X POST http://localhost:5402/api/conversations/S-100/messages -H "Content-Type: application/json" --data-binary "@unknown-order.json"
-curl.exe -i http://localhost:5402/api/conversations/S-999
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await FollowUp.RunAsync();
+if (only is "all" or "2") await RelevantFacts.RunAsync();
+if (only is "all" or "3") await Notes.RunAsync();
+if (only is "all" or "4") await PackContext.RunAsync();
+if (only is "all" or "5") await NewTopic.RunAsync();
 ```
 
 ## 6. Expected Output
 
-Both `S-100` replies are non-empty. After two turns, `messageCount` must be `5`. The GET body includes the system context with `ORD-1001` and `32.08`, plus the later user turns. The Contoso Cafe `S-200` reply is non-empty. The empty message returns HTTP 400. Unknown order `ORD-9999` and unknown conversation `S-999` return HTTP 404.
+Part 4 is exact. The others depend on the model.
+
+| Technique | Solves |
+|---|---|
+| Rewrite the question | "it", "that one", "the same" |
+| Choose facts | High cost, distraction |
+| State object | Forgotten key facts |
+| Budget with priorities | Context window overflow |
+| Topic check | Old topics that disturb new ones |
 
 ## 7. Verification
 
-1. Confirm both `S-100` replies are not empty.
-2. Confirm the stored history includes `ORD-1001` and the second user question.
-3. Confirm the Contoso Cafe conversation `S-200` returns a non-empty reply.
-4. Confirm the empty message returns HTTP 400.
-5. Confirm unknown order `ORD-9999` and unknown conversation `S-999` return HTTP 404.
+1. Part 1: the rewritten questions contain `ORD-1001`.
+2. Part 3: the state ends with `ORD-1002`.
+3. Part 4: "old messages" fits only in the largest budget.
+4. **Try it.** Add the preferred language to `ConversationState`.
+5. **Think.** A customer says "Forget my allergy, I was joking." Should the program delete the note? (Better ask. A wrong deletion is more dangerous than an extra warning.)
+
+**Key takeaways**
+
+- You choose the context, and the choice decides the quality.
+- Keep key facts in C#, not only in the chat.
+- Pack by priority and within a budget.
+
+Next: [Lab 04 – Implementing AI-Based Text Classification](04-Implementing-AI-Based-Text-Classification.md)

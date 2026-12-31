@@ -2,360 +2,447 @@
 
 ## 1. Context
 
-A packing-slip photo can answer a warehouse question that text alone cannot. **Image understanding** sends image bytes to a vision model and asks for the order ID. Northwind Retail prints `ORD-1001`. Contoso Cafe prints `ORD-1002`.
+Customers send photos: a broken mug, a label, a receipt. **Image understanding** turns such a picture into information that a program can use.
 
-OpenAI chat models can accept an image. A Groq-only setup uses the local Ollama vision model `moondream`, because this LearnPath uses Groq for text chat. Groq is text-only.
+> **Concept – a witness and a clerk.** A witness says freely what they saw. A clerk then fills in a form with it. Small vision models are good witnesses but poor clerks: they describe well and fail at strict forms. So this lab uses **two steps**: a vision model *describes*, and a text model *fills in the form*.
+
+```text
+image ─▶ vision model ─▶ description ─▶ text model ─▶ C# object ─▶ your rules
+         (the witness)                  (the clerk)
+```
+
+A strong hosted vision model can do both steps in one call.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `ImageUnderstandingApi` that listens on `http://localhost:5407`.
-
-When the API is running:
-
-- The API writes `packing-slip-1001.bmp` and `packing-slip-1002.bmp`
-- `POST /api/vision` for `PACK-1001` returns a non-empty vision reply
-- `POST /api/vision` for Contoso Cafe slip `PACK-1002` returns a non-empty vision reply
-- An empty question returns HTTP 400
-- Missing image `PACK-MISSING` returns HTTP 404
+- Get a description, and see the limits of narrow questions.
+- Turn a description into typed data.
+- Make images smaller before you send them.
+- Compare what the model saw with what you expect.
 
 ## 3. Prerequisites
 
 - .NET 10 SDK
-- Docker Desktop
-- An OpenAI API key, or Ollama with `moondream`
 - PowerShell or another terminal
-- `curl.exe`
+- Local Ollama with a vision model and a text model (free, used for the outputs in this lab), or an OpenAI API key
 
 ```powershell
-dotnet --version
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama   # first time only
 docker start learnpath-ollama
 docker exec learnpath-ollama ollama pull moondream
-$env:OPENAI_API_KEY = "<your-openai-key>"
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-If the Ollama container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull moondream
-```
-
-This lab is self-contained. Set `OPENAI_API_KEY` only when you want hosted vision. Otherwise the API calls Ollama `moondream`.
+Without a GPU, one image takes about half a minute. With `OPENAI_API_KEY` set, the lab uses `gpt-4.1-mini` for images, and the answers are much better. This lab stands alone.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module07\Lab08
 cd C:\LearnPath\Module07\Lab08
-dotnet new webapi -n ImageUnderstandingApi -f net10.0 --use-controllers
-cd ImageUnderstandingApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\ImageUnderstandingApi.http
+dotnet new console -n ImageUnderstanding -f net10.0
+cd ImageUnderstanding
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
+dotnet add package SkiaSharp --version 3.119.1
 ```
 
-### Step 2 – Create the packing-slip writer and vision service
-
-Create `Services\PackingSlipImages.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-namespace ImageUnderstandingApi.Services;
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
 
-public static class PackingSlipImages
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+**Create:** `Ai.cs`
+
+```csharp
+using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI;
+
+public static class Ai
 {
-    public static readonly Dictionary<string, string> Slips = new(StringComparer.OrdinalIgnoreCase)
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        ["PACK-1001"] = "ORD-1001",
-        ["PACK-1002"] = "ORD-1002"
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
+    }
+
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
+    {
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
     };
 
-    public static async Task WriteAllAsync()
+    private static IChatClient CreateChatClient()
     {
-        Directory.CreateDirectory("output");
-        foreach ((string imageId, string orderId) in Slips)
-        {
-            string path = Path.Combine("output", $"packing-slip-{orderId[^4..]}.bmp");
-            await File.WriteAllBytesAsync(path, CreateBitmap(orderId));
-        }
-    }
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
 
-    public static string? PathFor(string imageId)
-    {
-        if (!Slips.TryGetValue(imageId, out string? orderId))
-        {
-            return null;
-        }
-
-        return Path.Combine("output", $"packing-slip-{orderId[^4..]}.bmp");
-    }
-
-    public static byte[] CreateBitmap(string text)
-    {
-        const int width = 220;
-        const int height = 48;
-        int rowSize = ((width * 3 + 3) / 4) * 4;
-        int pixelSize = rowSize * height;
-        byte[] bmp = new byte[54 + pixelSize];
-        bmp[0] = (byte)'B';
-        bmp[1] = (byte)'M';
-        BitConverter.GetBytes(bmp.Length).CopyTo(bmp, 2);
-        BitConverter.GetBytes(54).CopyTo(bmp, 10);
-        BitConverter.GetBytes(40).CopyTo(bmp, 14);
-        BitConverter.GetBytes(width).CopyTo(bmp, 18);
-        BitConverter.GetBytes(height).CopyTo(bmp, 22);
-        BitConverter.GetBytes((short)1).CopyTo(bmp, 26);
-        BitConverter.GetBytes((short)24).CopyTo(bmp, 28);
-        BitConverter.GetBytes(pixelSize).CopyTo(bmp, 34);
-
-        for (int i = 54; i < bmp.Length; i++)
-        {
-            bmp[i] = 255;
-        }
-
-        DrawText(bmp, rowSize, height, 12, 16, text);
-        return bmp;
-    }
-
-    private static void DrawText(byte[] bmp, int rowSize, int height, int startX, int startY, string text)
-    {
-        Dictionary<char, string[]> glyphs = new()
-        {
-            ['O'] = ["01110", "10001", "10001", "10001", "01110"],
-            ['R'] = ["11110", "10001", "11110", "10100", "10010"],
-            ['D'] = ["11110", "10001", "10001", "10001", "11110"],
-            ['-'] = ["00000", "00000", "11111", "00000", "00000"],
-            ['0'] = ["01110", "10001", "10001", "10001", "01110"],
-            ['1'] = ["00100", "01100", "00100", "00100", "01110"],
-            ['2'] = ["11110", "00001", "01110", "10000", "11111"]
-        };
-
-        int cursor = startX;
-        foreach (char ch in text)
-        {
-            string[] glyph = glyphs[ch];
-            for (int row = 0; row < glyph.Length; row++)
-            {
-                for (int col = 0; col < glyph[row].Length; col++)
-                {
-                    if (glyph[row][col] != '1')
-                    {
-                        continue;
-                    }
-
-                    for (int dy = 0; dy < 3; dy++)
-                    {
-                        for (int dx = 0; dx < 3; dx++)
-                        {
-                            int x = cursor + col * 3 + dx;
-                            int y = startY + row * 3 + dy;
-                            int bmpY = height - 1 - y;
-                            int offset = 54 + bmpY * rowSize + x * 3;
-                            bmp[offset] = 0;
-                            bmp[offset + 1] = 0;
-                            bmp[offset + 2] = 0;
-                        }
-                    }
-                }
-            }
-
-            cursor += 18;
-        }
-    }
-}
-```
-
-Create `Services\VisionService.cs`:
-
-```csharp
-using System.Text;
-using System.Text.Json;
-using Microsoft.Extensions.AI;
-using OpenAI.Chat;
-
-namespace ImageUnderstandingApi.Services;
-
-public sealed class VisionService
-{
-    public async Task<(string Provider, string Reply)> ReadAsync(byte[] imageBytes, string question, CancellationToken cancellationToken)
-    {
         string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
         if (!string.IsNullOrWhiteSpace(openAiKey))
-        {
-            IChatClient client = new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
-            ChatMessage message = new(ChatRole.User,
-            [
-                new TextContent(question),
-                new DataContent(imageBytes, "image/bmp")
-            ]);
-            ChatResponse response = await client.GetResponseAsync([message], cancellationToken: cancellationToken);
-            return ("OpenAI", response.Text ?? string.Empty);
-        }
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
 
-        string imageBase64 = Convert.ToBase64String(imageBytes);
-        using HttpClient http = new() { BaseAddress = new Uri("http://localhost:11434"), Timeout = TimeSpan.FromMinutes(5) };
-        var request = new
-        {
-            model = "moondream",
-            stream = false,
-            messages = new[]
-            {
-                new
-                {
-                    role = "user",
-                    content = question,
-                    images = new[] { imageBase64 }
-                }
-            }
-        };
-        using StringContent content = new(JsonSerializer.Serialize(request), Encoding.UTF8, "application/json");
-        using HttpResponseMessage response = await http.PostAsync("/api/chat", content, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        using JsonDocument document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        string reply = document.RootElement.GetProperty("message").GetProperty("content").GetString()?.Trim() ?? string.Empty;
-        return ("Ollama", reply);
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
-}
-```
 
-### Step 3 – Register services
-
-Replace `Program.cs`:
-
-```csharp
-using ImageUnderstandingApi.Services;
-
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<VisionService>();
-
-var app = builder.Build();
-await PackingSlipImages.WriteAllAsync();
-app.MapControllers();
-app.Run();
-```
-
-### Step 4 – Create the vision endpoint
-
-Create `Models\VisionRequest.cs`:
-
-```csharp
-namespace ImageUnderstandingApi.Models;
-
-public sealed record VisionRequest(string ImageId, string Question);
-```
-
-Create `Controllers\VisionController.cs`:
-
-```csharp
-using ImageUnderstandingApi.Models;
-using ImageUnderstandingApi.Services;
-using Microsoft.AspNetCore.Mvc;
-
-namespace ImageUnderstandingApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class VisionController(VisionService vision) : ControllerBase
-{
-    [HttpPost]
-    public async Task<IActionResult> Post(VisionRequest request, CancellationToken cancellationToken)
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
     {
-        if (string.IsNullOrWhiteSpace(request.Question))
+        Provider = provider;
+        OpenAIClientOptions options = new()
         {
-            return BadRequest(new { message = "Question is required." });
-        }
-
-        if (string.IsNullOrWhiteSpace(request.ImageId))
-        {
-            return BadRequest(new { message = "ImageId is required." });
-        }
-
-        string? path = PackingSlipImages.PathFor(request.ImageId.Trim());
-        if (path is null || !File.Exists(path))
-        {
-            return NotFound(new { message = $"Image {request.ImageId} was not found." });
-        }
-
-        byte[] imageBytes = await File.ReadAllBytesAsync(path, cancellationToken);
-        (string provider, string reply) = await vision.ReadAsync(imageBytes, request.Question, cancellationToken);
-        return Ok(new
-        {
-            imageId = request.ImageId,
-            expectedOrderId = PackingSlipImages.Slips[request.ImageId.Trim()],
-            provider,
-            reply
-        });
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
     }
 }
 ```
 
-### Step 5 – Build
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
+
+**Create:** `Vision.cs`
+
+```csharp
+using System.ClientModel;
+using Microsoft.Extensions.AI;
+using OpenAI;
+
+public static class Vision
+{
+    private static readonly IChatClient Client = Create();
+
+    // One message with two parts: the text and the picture.
+    public static async Task<string> AskAsync(string question, byte[] png)
+    {
+        ChatMessage message = new(ChatRole.User, [new TextContent(question), new DataContent(png, "image/png")]);
+        ChatResponse r = await Client.GetResponseAsync([message], new ChatOptions { MaxOutputTokens = 60, Temperature = 0.1f });
+        return r.Text.Trim().ReplaceLineEndings(" ");
+    }
+
+    private static IChatClient Create()
+    {
+        string? key = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(key))
+            return new OpenAIClient(key).GetChatClient("gpt-4.1-mini").AsIChatClient();
+        OpenAIClientOptions local = new() { Endpoint = new Uri("http://localhost:11434/v1"), NetworkTimeout = TimeSpan.FromMinutes(4) };
+        return new OpenAIClient(new ApiKeyCredential("ollama"), local).GetChatClient("moondream").AsIChatClient();
+    }
+}
+```
+
+**Create:** `Pictures.cs`
+
+```csharp
+using SkiaSharp;
+
+// Draws simple test pictures, so that we know the correct answer.
+public static class Pictures
+{
+    public static byte[] Shape(string shape, SKColor color, int size = 300)
+    {
+        using SKBitmap bitmap = new(size, size);
+        using SKCanvas canvas = new(bitmap);
+        using SKPaint paint = new() { Color = color, IsAntialias = true };
+        canvas.Clear(SKColors.White);
+        if (shape == "circle") canvas.DrawCircle(size / 2f, size / 2f, size / 3f, paint);
+        else canvas.DrawRect(size / 4f, size / 4f, size / 2f, size / 2f, paint);
+        using SKData png = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+        return png.ToArray();
+    }
+}
+```
+
+### Step 2 – Open and narrow questions
+
+**Create:** `Questions.cs`
+
+```csharp
+using SkiaSharp;
+
+public static class Questions
+{
+    public static async Task RunAsync()
+    {
+        byte[] picture = Pictures.Shape("square", SKColors.Red);
+        foreach (string question in new[] { "Describe this image.", "What color is the square?" })
+        {
+            string answer = await Vision.AskAsync(question, picture);
+            Console.WriteLine($"{question}\n   {(answer.Length == 0 ? "(empty answer)" : answer)}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await Questions.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+Describe this image.
+   The image features a square, red square, or square-like shape, which is the main focus. It is placed in the center of the frame, drawing attention to its bold color and geometric form. The background of the image is white, which contrasts with the red square and makes it stand
+
+What color is the square?
+   The image features a square-shaped red object, which appears to be a square-shaped red square. The square is the main focus of the image, and it is placed in the center. The background is white, which contrasts with the red color of the square and makes it stand out.
+```
+
+**Read the output.** We asked a question that needs one word, and got a whole description. The tiny model describes, whatever you ask. When we prepared this lab, the same kind of question sometimes even returned an **empty** text, without any error. So **always check for an empty answer**, and test your questions with the model that you will really use.
+
+### Step 3 – From description to data
+
+> **Concept.** The second model never sees the image. It works only with the description. So an error of the witness is copied into the form.
+
+**Create:** `ToData.cs`
+
+```csharp
+using Microsoft.Extensions.AI;
+using SkiaSharp;
+
+public sealed record SeenObject(string Color, string Shape);
+
+public static class ToData
+{
+    public static async Task<(string Description, SeenObject? Data)> ReadAsync(byte[] picture)
+    {
+        string description = await Vision.AskAsync("Describe this image.", picture);
+        if (description.Length == 0) return ("", null);               // nothing seen: do not invent data
+
+        ChatResponse<SeenObject> r = await Ai.Chat.GetResponseAsync<SeenObject>(
+            $"From this image description, extract the color and the shape (circle or square) of the main object, not of the background. One word each, lower case.\n\nDescription: {description}", Ai.Options());
+        return (description, r.TryGetResult(out SeenObject? data) ? data : null);
+    }
+
+    public static async Task RunAsync()
+    {
+        foreach (var (label, picture) in new[]
+        {
+            ("red square", Pictures.Shape("square", SKColors.Red)),
+            ("blue circle", Pictures.Shape("circle", SKColors.Blue))
+        })
+        {
+            var (description, data) = await ReadAsync(picture);
+            Console.WriteLine($"real   : {label}\nwitness: {description}\nform   : color={data?.Color ?? "-"}, shape={data?.Shape ?? "-"}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await ToData.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+real   : red square
+witness: The image features a square-shaped red square that is the main focus. The square is slightly tilted to the left, giving it a unique appearance. The background of the image is white, which contrasts with the red square and makes it stand out. The square is the only object in the image
+form   : color=red, shape=square
+
+real   : blue circle
+witness: The image features a large blue circle that is the main focus. The circle is outlined in white, making it stand out against the white background. The circle is the only object in the image, and it occupies most of the frame. The simplicity of the image, with the circle being the only
+form   : color=blue, shape=circle
+```
+
+Compare the three lines for each picture. The witness may add details that are not there, for example a "slightly tilted" square. The form asks only for colour and shape, so these inventions disappear. The form is now something that a C# program can use in an `if`.
+
+### Step 4 – Smaller images
+
+> **Concept.** A phone photo often has 4000 × 3000 pixels. Models reduce large images anyway. If you resize first, you send less data, and with many hosted models you pay less. Do not go too small, or text in the image becomes unreadable.
+
+**Create:** `Smaller.cs`
+
+```csharp
+using SkiaSharp;
+
+public static class Smaller
+{
+    private static byte[] Resize(byte[] image, int longestSide)
+    {
+        using SKCodec codec = SKCodec.Create(new MemoryStream(image)) ?? throw new InvalidDataException("Not a readable image.");
+        using SKBitmap original = SKBitmap.Decode(codec);
+        double factor = Math.Min(1.0, (double)longestSide / Math.Max(original.Width, original.Height));   // never enlarge
+        SKImageInfo size = new(Math.Max(1, (int)(original.Width * factor)), Math.Max(1, (int)(original.Height * factor)));
+        using SKBitmap small = original.Resize(size, new SKSamplingOptions(SKCubicResampler.Mitchell));
+        using SKData png = small.Encode(SKEncodedImageFormat.Png, 100);
+        return png.ToArray();
+    }
+
+    private static string Info(byte[] image)
+    {
+        using SKBitmap b = SKBitmap.Decode(image);
+        return $"{b.Width} x {b.Height}, {image.Length / 1024.0:0.0} KB";
+    }
+
+    public static Task RunAsync()
+    {
+        byte[] large = Pictures.Shape("circle", SKColors.Blue, 3000);
+        Console.WriteLine($"original        : {Info(large)}");
+        Console.WriteLine($"longest side 768: {Info(Resize(large, 768))}");
+        byte[] tiny = Pictures.Shape("circle", SKColors.Blue, 200);
+        Console.WriteLine($"small image     : {Info(tiny)} -> {Info(Resize(tiny, 768))} (not enlarged)");
+        try { Resize("not an image"u8.ToArray(), 768); }
+        catch (InvalidDataException ex) { Console.WriteLine($"text file       : {ex.Message}"); }
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Smaller.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+original        : 3000 x 3000, 79.2 KB
+longest side 768: 768 x 768, 10.8 KB
+small image     : 200 x 200, 3.0 KB -> 200 x 200, 3.0 KB (not enlarged)
+text file       : Not a readable image.
+```
+
+A real photo has many colours and is much larger than our simple drawing, so the saving there is greater. Resizing also proves that the file is a real image.
+
+### Step 5 – Does the picture match?
+
+> **Concept.** Do not let the model decide about money. Let it report **what it sees**. Your C# rule compares this with the order and decides about the next step.
+
+**Create:** `MatchOrder.cs`
+
+```csharp
+using SkiaSharp;
+
+public static class MatchOrder
+{
+    public static async Task RunAsync()
+    {
+        const string orderedColor = "red";
+        foreach (var (label, picture) in new[]
+        {
+            ("customer sends a red item", Pictures.Shape("square", SKColors.Red)),
+            ("customer sends a green item", Pictures.Shape("square", SKColors.Green))
+        })
+        {
+            var (_, data) = await ToData.ReadAsync(picture);
+            string decision = data is null ? "no information, a person must look at the photo"
+                : data.Color.Contains(orderedColor, StringComparison.OrdinalIgnoreCase) ? "matches the order"
+                : $"saw '{data.Color}', ordered '{orderedColor}': a person must look at the photo";
+            Console.WriteLine($"{label}: {decision}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await MatchOrder.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+customer sends a red item: matches the order
+customer sends a green item: saw 'green', ordered 'red': a person must look at the photo
+```
+
+In every unclear case, the result is "a person must look", and never "refused".
+
+> **Privacy.** Photos often show more than intended: faces, addresses, screens, and in the file data even the place where the photo was taken. Resizing as in Step 4 creates a new file without this hidden data. Ask only for the photos that you need, and delete them afterwards.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5407
-```
-
-Wait until the API is listening. Confirm the files exist:
+Run every part in order:
 
 ```powershell
-dir C:\LearnPath\Module07\Lab08\ImageUnderstandingApi\output
+dotnet run
 ```
 
-In a second terminal:
+Or run one part, for example part 2:
 
 ```powershell
-cd C:\LearnPath\Module07\Lab08\ImageUnderstandingApi
+dotnet run -- 2
 ```
 
-Create `pack-1001.json`:
+Your finished `Program.cs`:
 
-```json
-{ "imageId": "PACK-1001", "question": "Read the order ID in this packing slip image." }
-```
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 
-Create `pack-1002.json`:
-
-```json
-{ "imageId": "PACK-1002", "question": "Read the Contoso Cafe order ID in this packing slip image." }
-```
-
-Create `empty.json`:
-
-```json
-{ "imageId": "PACK-1001", "question": "" }
-```
-
-Create `missing.json`:
-
-```json
-{ "imageId": "PACK-MISSING", "question": "Read the order ID in this packing slip image." }
-```
-
-```powershell
-curl.exe -i -X POST http://localhost:5407/api/vision -H "Content-Type: application/json" --data-binary "@pack-1001.json"
-curl.exe -i -X POST http://localhost:5407/api/vision -H "Content-Type: application/json" --data-binary "@pack-1002.json"
-curl.exe -i -X POST http://localhost:5407/api/vision -H "Content-Type: application/json" --data-binary "@empty.json"
-curl.exe -i -X POST http://localhost:5407/api/vision -H "Content-Type: application/json" --data-binary "@missing.json"
+if (only is "all" or "1") await Questions.RunAsync();
+if (only is "all" or "2") await ToData.RunAsync();
+if (only is "all" or "3") await Smaller.RunAsync();
+if (only is "all" or "4") await MatchOrder.RunAsync();
 ```
 
 ## 6. Expected Output
 
-`output\packing-slip-1001.bmp` and `output\packing-slip-1002.bmp` must exist. Both vision replies vary and must be non-empty. The JSON includes `expectedOrderId` `ORD-1001` or `ORD-1002` and provider `OpenAI` or `Ollama`. The empty question must return HTTP 400. Missing image `PACK-MISSING` must return HTTP 404.
+Part 3 has fixed pixel sizes. Parts 1, 2 and 4 depend on the model, and the tiny model makes mistakes.
+
+| Step | Typical error | Protection |
+|---|---|---|
+| Upload | Not an image, too large | Decode and resize |
+| Description | Empty or invented | Check, better model |
+| Form | Copies errors of the description | Compare with your data |
+| Decision | Wrong refusal | A person looks at unclear cases |
 
 ## 7. Verification
 
-1. Confirm both packing-slip images exist.
-2. Confirm both vision replies are not empty.
-3. Confirm the empty question returns HTTP 400.
-4. Confirm missing image `PACK-MISSING` returns HTTP 404.
-5. Confirm Groq is not used for vision. Use OpenAI or Ollama `moondream`.
+1. Part 1: the open question returns a description.
+2. Part 2: compare the form with the real shape and colour.
+3. Part 3: the large image becomes 768 × 768, and the small one stays the same.
+4. **Try it.** Load one of your own photos with `File.ReadAllBytesAsync`, resize it and describe it.
+5. **Try it.** Print the word "BROKEN" on a picture. Does the model describe the object or repeat the word? (Text in an image can influence a model, like text in a prompt.)
+
+**Key takeaways**
+
+- Describe first, then structure.
+- Check for empty answers, and resize before sending.
+- The model reports, C# compares, and a person decides unclear cases.
+
+Next: [Lab 09 – Implementing AI-Based Business Data Analysis](09-Implementing-AI-Based-Business-Data-Analysis.md)

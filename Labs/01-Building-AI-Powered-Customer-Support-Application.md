@@ -2,319 +2,422 @@
 
 ## 1. Context
 
-Northwind Retail customers ask about orders such as `ORD-1001`. A support API looks up the live order in SQL Server, sends those facts to a model, and returns a short answer. Contoso Cafe has a second order, `ORD-1002`.
+A customer support assistant looks like a chat with a model. In reality, the model is only **one** of several steps. This lab shows the **pattern** behind such an application, one step at a time, with very small examples. You will not build a complete product.
 
-This lab builds that first support application. The controller owns HTTP validation. SQL Server owns the business data. `IChatClient` owns the model call. Groq, OpenAI, or Ollama can supply the model.
+> **Concept – a new employee at the help desk.** On the first day, a new employee is friendly and writes well, but does not know your rules or your orders. You give them a handbook, access to the order system, and one instruction: "If you are not sure, ask a colleague". An AI assistant needs exactly the same three things.
+
+| What the employee needs | In the application |
+|---|---|
+| Handbook | **Policies** added to the prompt |
+| Order system | **Order data**, looked up by your C# code |
+| "Ask a colleague" | **Handover** to a person |
+
+> **Concept – grounding.** Giving the model the facts it must use for an answer is called *grounding*. An answer without grounding is a guess in polite words.
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `SupportApi` that listens on `http://localhost:5400`.
-
-When the API is running:
-
-- `POST /api/support` for `ORD-1001` returns HTTP 200, total `32.08`, and a non-empty answer
-- The same endpoint for Contoso Cafe order `ORD-1002` returns HTTP 200 and total `12.50`
-- An empty question returns HTTP 400
-- Unknown order `ORD-9999` returns HTTP 404
+- Compare an assistant with and without company facts.
+- Look up order data safely in C#.
+- Decide when a person must take over.
+- See the steps work together for different customers.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe`
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), a Groq API key, or an OpenAI API key
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-ollama
-$env:GROQ_API_KEY = "<your-groq-key>"
-```
-
-If a container does not exist yet:
-
-```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
+docker start learnpath-ollama
+docker exec learnpath-ollama ollama pull qwen2.5:3b
 ```
 
-This lab is self-contained. Wait until SQL Server accepts connections on port `1433`.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:GROQ_API_KEY = "<your-groq-key>"
+# or
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module07\Lab01
 cd C:\LearnPath\Module07\Lab01
-dotnet new webapi -n SupportApi -f net10.0 --use-controllers
-cd SupportApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\SupportApi.http
+dotnet new console -n SupportPattern -f net10.0
+cd SupportPattern
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
 ```
 
-### Step 2 – Create the order store
-
-Create `Services\OrderStore.cs`:
+**Replace the entire file:** `Program.cs`
 
 ```csharp
-using Microsoft.Data.SqlClient;
-
-namespace SupportApi.Services;
-
-public sealed record OrderFact(string OrderId, string CustomerName, string Status, decimal Total, string Warehouse);
-
-public sealed class OrderStore
-{
-    private const string Master = "Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Database = "Server=localhost,1433;Database=NorthwindApp07_01;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-
-    public async Task InitializeAsync()
-    {
-        await WaitForSqlAsync();
-        await using (SqlConnection master = new(Master))
-        {
-            await master.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindApp07_01') IS NULL CREATE DATABASE [NorthwindApp07_01];", master);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection sql = new(Database);
-        await sql.OpenAsync();
-        await using SqlCommand seed = new("""
-            IF OBJECT_ID('dbo.Orders') IS NULL
-            CREATE TABLE dbo.Orders (
-                OrderId nvarchar(20) PRIMARY KEY,
-                CustomerName nvarchar(80) NOT NULL,
-                Status nvarchar(40) NOT NULL,
-                Total decimal(10,2) NOT NULL,
-                Warehouse nvarchar(20) NOT NULL);
-            DELETE FROM dbo.Orders;
-            INSERT INTO dbo.Orders (OrderId, CustomerName, Status, Total, Warehouse) VALUES
-            ('ORD-1001', 'Northwind Retail', 'Completed', 32.08, 'WH-NORTH'),
-            ('ORD-1002', 'Contoso Cafe', 'Processing', 12.50, 'WH-NORTH');
-            """, sql);
-        await seed.ExecuteNonQueryAsync();
-    }
-
-    public async Task<OrderFact?> FindAsync(string orderId)
-    {
-        await using SqlConnection sql = new(Database);
-        await sql.OpenAsync();
-        await using SqlCommand command = new("SELECT OrderId, CustomerName, Status, Total, Warehouse FROM dbo.Orders WHERE OrderId = @id", sql);
-        command.Parameters.AddWithValue("@id", orderId);
-        await using SqlDataReader reader = await command.ExecuteReaderAsync();
-        if (!await reader.ReadAsync())
-        {
-            return null;
-        }
-
-        return new OrderFact(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetDecimal(3), reader.GetString(4));
-    }
-
-    private static async Task WaitForSqlAsync()
-    {
-        for (int attempt = 0; attempt < 30; attempt++)
-        {
-            try
-            {
-                await using SqlConnection connection = new(Master);
-                await connection.OpenAsync();
-                return;
-            }
-            catch (SqlException)
-            {
-                await Task.Delay(1000);
-            }
-        }
-
-        throw new InvalidOperationException("SQL Server did not accept connections on localhost,1433.");
-    }
-}
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
 ```
 
-### Step 3 – Register services
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
 
-Replace `Program.cs`:
+**Create:** `Ai.cs`
 
 ```csharp
 using System.ClientModel;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
-using SupportApi.Services;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-
-var app = builder.Build();
-await app.Services.GetRequiredService<OrderStore>().InitializeAsync();
-app.MapControllers();
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Ai
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static string Provider { get; private set; } = "";
+    public static IChatClient Chat { get; } = CreateChatClient();
+
+    // Sends one prompt (plus an optional system message) and returns the reply text.
+    public static async Task<string> AskAsync(
+        string prompt, string? system = null, float temperature = 0f, int maxTokens = 200)
     {
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        List<ChatMessage> messages = [];
+        if (system is not null) messages.Add(new ChatMessage(ChatRole.System, system));
+        messages.Add(new ChatMessage(ChatRole.User, prompt));
+
+        ChatResponse response = await Chat.GetResponseAsync(messages, Options(temperature, maxTokens));
+        return response.Text.Trim();
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    // The Groq model "thinks" before it answers, and thinking uses output tokens too.
+    public static ChatOptions Options(float temperature = 0f, int maxTokens = 200) => new()
     {
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        Temperature = temperature,
+        MaxOutputTokens = Provider == "Groq" ? maxTokens + 1000 : maxTokens
+    };
+
+    private static IChatClient CreateChatClient()
+    {
+        string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        if (!string.IsNullOrWhiteSpace(groqKey))
+            return Connect("Groq", "openai/gpt-oss-20b", groqKey, "https://api.groq.com/openai/v1");
+
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return Connect("OpenAI", "gpt-4.1-mini", openAiKey, "https://api.openai.com/v1");
+
+        string localModel = Environment.GetEnvironmentVariable("OLLAMA_MODEL") ?? "qwen2.5:3b";
+        return Connect("Ollama", localModel, "ollama", "http://localhost:11434/v1");
     }
 
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
-}
-```
-
-### Step 4 – Create the support endpoint
-
-Create `Models\SupportRequest.cs`:
-
-```csharp
-namespace SupportApi.Models;
-
-public sealed record SupportRequest(string OrderId, string Question);
-```
-
-Create `Controllers\SupportController.cs`:
-
-```csharp
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.AI;
-using SupportApi.Models;
-using SupportApi.Services;
-
-namespace SupportApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class SupportController(OrderStore store, IChatClient chatClient) : ControllerBase
-{
-    [HttpPost]
-    public async Task<IActionResult> Post(SupportRequest request, CancellationToken cancellationToken)
+    private static IChatClient Connect(string provider, string model, string key, string endpoint)
     {
-        if (string.IsNullOrWhiteSpace(request.Question))
+        Provider = provider;
+        OpenAIClientOptions options = new()
         {
-            return BadRequest(new { message = "Question is required." });
-        }
-
-        if (string.IsNullOrWhiteSpace(request.OrderId))
-        {
-            return BadRequest(new { message = "OrderId is required." });
-        }
-
-        OrderFact? order = await store.FindAsync(request.OrderId.Trim());
-        if (order is null)
-        {
-            return NotFound(new { message = $"Order {request.OrderId} was not found." });
-        }
-
-        string prompt = $"""
-            You are a Northwind Retail support agent.
-            Order {order.OrderId} belongs to {order.CustomerName}, status {order.Status}, total {order.Total:0.00}, warehouse {order.Warehouse}.
-            Answer the customer in two sentences. Copy the order id and total exactly.
-            Question: {request.Question}
-            """;
-
-        ChatResponse response = await chatClient.GetResponseAsync(prompt, cancellationToken: cancellationToken);
-        return Ok(new
-        {
-            orderId = order.OrderId,
-            customerName = order.CustomerName,
-            status = order.Status,
-            total = order.Total,
-            warehouse = order.Warehouse,
-            answer = response.Text
-        });
+            Endpoint = new Uri(endpoint),
+            NetworkTimeout = TimeSpan.FromMinutes(3)
+        };
+        return new OpenAIClient(new ApiKeyCredential(key), options).GetChatClient(model).AsIChatClient();
     }
 }
 ```
 
-### Step 5 – Build
+`Ai.cs` is plumbing, not the lesson. It picks a provider (Groq, then OpenAI, then local Ollama) and gives you `Ai.AskAsync(prompt)`, which sends one prompt and returns the text. Temperature is `0` by default, so that two runs differ because of **your change**, not because of chance.
+
+### Step 2 – Without and with company facts
+
+**Create:** `Grounding.cs`
+
+```csharp
+public static class Grounding
+{
+    public const string Policies = """
+        - Returns are possible within 14 days.
+        - Delivery takes 3 working days.
+        - Broken items are replaced free of charge.
+        """;
+
+    public static async Task RunAsync()
+    {
+        foreach (string question in new[] { "How many days do I have to return a mug?", "How long does delivery take?", "Do you have a shop in Oslo?" })
+        {
+            string without = await Ai.AskAsync(question, "You are a support assistant of Northwind Tea. Answer in one short sentence.", maxTokens: 60);
+            string with = await Ai.AskAsync(question, $"""
+                You are a support assistant of Northwind Tea. Answer in one short sentence.
+                Use only these policies. If they do not contain the answer, say: I do not know, I will ask a colleague.
+                {Policies}
+                """, maxTokens: 60);
+            Console.WriteLine($"Q      : {question}\nWITHOUT: {without}\nWITH   : {with}\n");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "1") await Grounding.RunAsync();
+```
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+Q      : How many days do I have to return a mug?
+WITHOUT: Northwind Tea does not specify return policies for mugs or any other products. For accurate information, please contact Northwind Tea's customer service directly.
+WITH   : You have 14 days to return a mug.
+
+Q      : How long does delivery take?
+WITHOUT: Delivery times can vary and are determined by your location and the shipping method chosen. Please check your order confirmation for specific details.
+WITH   : Delivery takes 3 working days.
+
+Q      : Do you have a shop in Oslo?
+WITHOUT: I don't sell tea in physical stores; our Northwind Tea is an online business.
+WITH   : I do not know, I will ask a colleague.
+```
+
+**What changed?** Without facts, the best possible answer is "please ask somebody else", and that does not help the customer. The worst is an invention: for Oslo, our model claimed that Northwind Tea is an online business. Nobody told it that. With the policies, the answers are short, useful and correct. The third question is not covered by any policy. There, a good assistant admits that it does not know.
+
+### Step 3 – Order data comes from C#
+
+> **Concept.** The model must never decide *which* data a customer may see. Your code finds the order number, checks the owner, and passes on only the allowed facts.
+
+**Create:** `OrderFacts.cs`
+
+```csharp
+using System.Text.RegularExpressions;
+
+public static class OrderFacts
+{
+    // Stands in for a database table.
+    private static readonly (string Id, string Customer, string Status)[] Orders =
+    [
+        ("ORD-1001", "Asha", "shipped, arrives on Friday"),
+        ("ORD-1002", "Omar", "waiting for payment")
+    ];
+
+    public static string Find(string message, string signedInCustomer)
+    {
+        Match number = Regex.Match(message, @"ORD-\d{4}", RegexOptions.IgnoreCase);
+        if (!number.Success) return "The customer did not name an order.";
+        var order = Orders.FirstOrDefault(o => o.Id.Equals(number.Value, StringComparison.OrdinalIgnoreCase) && o.Customer == signedInCustomer);
+        return order.Id is null ? $"There is no order {number.Value} for this customer." : $"Order {order.Id}: {order.Status}.";
+    }
+
+    public static Task RunAsync()
+    {
+        foreach (var (customer, message) in new[]
+        {
+            ("Asha", "Where is ord-1001?"),
+            ("Asha", "Where is ORD-1002?"),          // belongs to Omar
+            ("Omar", "Where is my parcel?")
+        })
+            Console.WriteLine($"{customer}: {message}\n   facts: {Find(message, customer)}");
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await OrderFacts.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+Asha: Where is ord-1001?
+   facts: Order ORD-1001: shipped, arrives on Friday.
+Asha: Where is ORD-1002?
+   facts: There is no order ORD-1002 for this customer.
+Omar: Where is my parcel?
+   facts: The customer did not name an order.
+```
+
+There is no model in this step. Asha gets no information about Omar's order, and no clever sentence can change that.
+
+### Step 4 – When must a person take over?
+
+> **Concept – human handover.** Some messages are too important for an automatic answer: injuries, legal threats, or a customer who asks for a person. A simple rule in C# is better here than a model, because it is always the same and easy to check.
+
+**Create:** `Handover.cs`
+
+```csharp
+public static class Handover
+{
+    private static readonly string[] Words = ["lawyer", "injured", "burned", "human", "real person"];
+
+    public static string? Reason(string message) =>
+        Words.FirstOrDefault(w => message.Contains(w, StringComparison.OrdinalIgnoreCase));
+
+    public static Task RunAsync()
+    {
+        foreach (string message in new[]
+        {
+            "Where is my parcel?",
+            "I burned my hand because the mug broke!",
+            "Let me talk to a human.",
+            "The hot tea hurt my daughter."
+        })
+            Console.WriteLine($"{(Reason(message) is string word ? $"PERSON ('{word}')" : "assistant"),-18} <- {message}");
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await Handover.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+assistant          <- Where is my parcel?
+PERSON ('burned')  <- I burned my hand because the mug broke!
+PERSON ('human')   <- Let me talk to a human.
+assistant          <- The hot tea hurt my daughter.
+```
+
+The last message is serious too, but no word from the list appears. That is the limit of word lists. Real systems combine such rules with AI classification (Lab 04).
+
+### Step 5 – The steps together
+
+> **Concept.** The order matters: *check for handover → collect facts → ask the model*. The model comes **last**, when everything it needs is ready.
+
+**Create:** `Together.cs`
+
+```csharp
+public static class Together
+{
+    private static async Task<string> AnswerAsync(string customer, string message)
+    {
+        if (Handover.Reason(message) is not null)
+            return "A colleague will contact you as soon as possible.";        // no model call
+
+        string facts = OrderFacts.Find(message, customer);
+        return await Ai.AskAsync(message, $"""
+            You are a friendly support assistant of Northwind Tea. The customer is {customer}.
+            Answer in at most two short sentences. Use only the facts below.
+            If they do not contain the answer, say: I do not know, I will ask a colleague.
+
+            Order facts: {facts}
+            Policies:
+            {Grounding.Policies}
+            """, maxTokens: 80);
+    }
+
+    public static async Task RunAsync()
+    {
+        foreach (var (customer, message) in new[]
+        {
+            ("Asha", "Hello, when will ORD-1001 arrive?"),
+            ("Omar", "Why is ORD-1002 not here yet?"),
+            ("Asha", "My mug arrived broken. What now?"),
+            ("Omar", "I will call my lawyer!")
+        })
+            Console.WriteLine($"{customer}: {message}\nAI: {await AnswerAsync(customer, message)}\n");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await Together.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+Asha: Hello, when will ORD-1001 arrive?
+AI: Order ORD-1001 arrives on Friday.
+
+Omar: Why is ORD-1002 not here yet?
+AI: ORD-1002 is waiting for payment, so the delivery process has not started yet.
+
+Asha: My mug arrived broken. What now?
+AI: Since the mug is broken, you can return it free of charge according to our policies.
+
+Omar: I will call my lawyer!
+AI: A colleague will contact you as soon as possible.
+```
+
+**Read the output.** Four customers, four situations, one short method. Check each answer against the facts from Step 2 and Step 3. Look closely at the broken mug: our policy says that broken items are **replaced** free of charge. The small model wrote that the customer can **return** it. That is close, friendly and not our rule. Grounding makes such errors rarer, and it does not remove them. Lab 10 shows how to check answers.
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5400
-```
-
-Wait until the API is listening. In a second terminal:
+Run every part in order:
 
 ```powershell
-cd C:\LearnPath\Module07\Lab01\SupportApi
+dotnet run
 ```
 
-Create `support-1001.json`:
-
-```json
-{ "orderId": "ORD-1001", "question": "What is the status and total of my order ORD-1001?" }
-```
-
-Create `support-1002.json`:
-
-```json
-{ "orderId": "ORD-1002", "question": "Has Contoso Cafe order ORD-1002 shipped from WH-NORTH?" }
-```
-
-Create `empty.json`:
-
-```json
-{ "orderId": "ORD-1001", "question": "   " }
-```
-
-Create `unknown.json`:
-
-```json
-{ "orderId": "ORD-9999", "question": "What is the total of ORD-9999?" }
-```
+Or run one part, for example part 2:
 
 ```powershell
-curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@support-1001.json"
-curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@support-1002.json"
-curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@empty.json"
-curl.exe -i -X POST http://localhost:5400/api/support -H "Content-Type: application/json" --data-binary "@unknown.json"
+dotnet run -- 2
+```
+
+Your finished `Program.cs`:
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await Grounding.RunAsync();
+if (only is "all" or "2") await OrderFacts.RunAsync();
+if (only is "all" or "3") await Handover.RunAsync();
+if (only is "all" or "4") await Together.RunAsync();
 ```
 
 ## 6. Expected Output
 
-The answer text varies. The `ORD-1001` response must look similar to:
+Parts 2 and 3 are exact. The wording of parts 1 and 4 depends on the model.
 
-```text
-HTTP/1.1 200 OK
-
-{"orderId":"ORD-1001","customerName":"Northwind Retail","status":"Completed","total":32.08,"warehouse":"WH-NORTH","answer":"ORD-1001 is Completed and totals 32.08."}
-```
-
-The `ORD-1002` response must return HTTP 200, customer `Contoso Cafe`, and total `12.50`. The empty question must return HTTP 400. Unknown order `ORD-9999` must return HTTP 404.
+| Task | Who does it? |
+|---|---|
+| Find the order, check the owner | C# |
+| Decide about injuries and legal matters | C# rule, then a person |
+| Understand the question, write a friendly answer | Model |
 
 ## 7. Verification
 
-1. Confirm the `ORD-1001` response returns 200, total `32.08`, warehouse `WH-NORTH`, and a non-empty answer.
-2. Confirm the Contoso Cafe `ORD-1002` response returns 200 and total `12.50`.
-3. Confirm the empty question returns HTTP 400.
-4. Confirm unknown order `ORD-9999` returns HTTP 404.
-5. Confirm a hosted key is not stored in source files.
+1. Part 1: with policies, the return period is 14 days.
+2. Part 2: Asha cannot see `ORD-1002`.
+3. Part 4: the lawyer message never reaches the model.
+4. **Try it.** Add the policy "Gift wrapping costs 2.00", and ask about it. You changed no code, only a fact.
+5. **Try it.** Add words to the handover list, so that the last message of part 3 is found.
+6. **Think.** Why does the program not store the policies *inside* the model? (They change. A fact in the prompt can be corrected in a minute.)
+
+**Key takeaways**
+
+- A support application is mostly normal code around one model call.
+- Facts come from your system, and language comes from the model.
+- Always offer a way to a person.
+
+Next: [Lab 02 – Implementing Prompt Templates](02-Implementing-Prompt-Templates.md)

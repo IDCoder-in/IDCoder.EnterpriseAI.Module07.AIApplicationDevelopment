@@ -1,98 +1,87 @@
 # Module 07 – Enterprise AI Application Development
 
-This module builds a local Northwind Retail support desk. Customers and warehouse staff ask about live orders, tickets, packing notes, and catalog prices. The desk stores operational facts in SQL Server, keeps conversation and rate-limit state in Redis when a lab needs it, and generates answers with Groq when `GROQ_API_KEY` is set, otherwise with OpenAI, otherwise with Ollama.
+This module is about typical **business tasks** for AI: support, classification, extraction, summaries, emails, images and data analysis. The last labs show how to make such features safe: validation, fallback, limits and tests.
 
-Each lab is a self-contained slice of that desk. Later labs add prompt templates, conversation state, classification, extraction, summarization, email generation, image understanding, business analysis, validation, fallback, rate limiting, and tests.
+One idea returns in every lab: **the model writes and understands language, and C# is responsible for facts, calculations and decisions.**
+
+## How each lab works
+
+Each lab is an **independent lesson about one topic**. It is not a part of a larger project, and you do not need code from any other lab. You can start with the lab that interests you.
+
+Every lab follows the same path:
+
+1. **Context** explains the idea in simple words, with an everyday comparison.
+2. Each step starts with a **Concept** box. You read *what* and *why* before you write code.
+3. You add **one small file per idea** and run only this part, for example `dotnet run -- 2`.
+4. You compare: **without and with** the concept, or several inputs with the same code.
+5. **Read the output** explains what you see, including mistakes that models make.
+6. **Verification** has checks, small experiments (**Try it**) and the key takeaways.
+
+> **Your output will look different.** Models do not always write the same words. The printed outputs come from real runs with the local model named below. Compare the *pattern*, not each word. Labs or parts that do not call a model are marked, and there your output should match.
 
 ## Learning objectives
 
-- Build an AI-powered customer support application that reads live SQL Server order facts.
-- Fill prompt templates from order and ticket data instead of copying prompt text.
-- Keep conversation history and inject the current order context on every turn.
-- Classify tickets, extract fields, summarize documents, and draft customer emails.
-- Interpret packing-slip images and analyze sales lines with computed totals.
-- Validate AI responses before they reach a user or database.
-- Fall back across providers and protect the API with rate limits.
-- Test AI-powered application behavior with a fake chat client.
+- Ground answers in company facts, and hand difficult cases to a person.
+- Reuse prompts with templates and versions.
+- Choose what the model should know for each question.
+- Classify, extract, summarize and write, and check each result.
+- Explain numbers that C# has calculated.
+- Turn photos into data.
+- Validate answers, switch providers, limit usage and test everything.
 
 ## Prerequisites
 
-- ASP.NET Core experience from Module 02.
-- .NET AI integration skills from Module 06, including `IChatClient` and configuration of at least one model provider.
-- Docker Desktop running.
+- C# with `async`/`await` and records.
+- You can call a model with `IChatClient` (Module 06, Labs 01 and 05).
 
-## Required software and technology
+## Setup
 
-- .NET 10 SDK
-- Git
-- Docker Desktop
-- SQL Server container `learnpath-sql` on `localhost,1433`
-- Redis container `learnpath-redis` on `localhost:6379` for conversation and rate-limit labs
-- Ollama container `learnpath-ollama` with `llama3.2:1b` and `moondream`
-- A Groq API key, an OpenAI API key, or Ollama for chat
-- An OpenAI API key, or Ollama with `moondream`, for the vision lab
+You need the **.NET 10 SDK** and **one** model provider. The labs choose a provider in this order:
 
-Chat prefers Groq when `GROQ_API_KEY` is set, then OpenAI when `OPENAI_API_KEY` is set, then Ollama `llama3.2:1b`. Groq is text-only. Vision uses OpenAI when keyed, otherwise Ollama `moondream`. Store keys in environment variables. Do not place real keys in source files.
+| Provider | Setting | Chat model |
+|---|---|---|
+| Groq (hosted) | `GROQ_API_KEY` | `openai/gpt-oss-20b` |
+| OpenAI (hosted) | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| Ollama (local, free) | nothing | `qwen2.5:3b` |
 
-SQL Server login: `sa` / `LearnPath!2026`. Each lab creates its own database.
+A few labs are about one provider or use another order. They say so in their prerequisites.
 
-On a first-time setup, create the containers the module needs:
+For the local way, install Docker Desktop and run this once:
 
 ```powershell
-docker run -d --name learnpath-sql -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=LearnPath!2026" -p 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
-docker run -d --name learnpath-redis -p 6379:6379 redis:7
 docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
-docker exec learnpath-ollama ollama pull llama3.2:1b
-docker exec learnpath-ollama ollama pull moondream
+docker exec learnpath-ollama ollama pull qwen2.5:3b   # chat
+docker exec learnpath-ollama ollama pull moondream   # images, Lab 08
 ```
 
-After the containers exist, later sessions can start them with:
+Later, `docker start learnpath-ollama` is enough. Without a graphics card, a short answer takes some seconds.
 
-```powershell
-docker start learnpath-sql
-docker start learnpath-redis
-docker start learnpath-ollama
-```
+> **Why `qwen2.5:3b`?** The smaller `llama3.2:1b` is faster, but it often failed at classification and tool calls when we tested the labs. On a computer with little memory you can still use it: `$env:OLLAMA_MODEL = "llama3.2:1b"`.
 
-If `docker run` reports that the container name is already in use, start the existing container instead of creating it again. Wait until SQL Server accepts connections before a lab that seeds orders or tickets.
+Never write a real API key in a source file. Use environment variables or user secrets.
 
-## Shared Northwind facts
-
-- Order `ORD-1001` for Northwind Retail totals `32.08` and left warehouse `WH-NORTH`.
-- `SKU-TEA` price `12.50`. `SKU-MUG` price `7.08`.
-- Support tickets arrive from Contoso Cafe and Fabrikam Foods.
+All example data is in memory. You do not need SQL Server or Redis for this module. Lab 12 works without any model.
 
 ## Labs
 
-1. [Building an AI-Powered Customer Support Application](Labs/01-Building-AI-Powered-Customer-Support-Application.md) — port `5400`
-2. [Implementing Prompt Templates](Labs/02-Implementing-Prompt-Templates.md) — port `5401`
-3. [Implementing Conversation and Context Management](Labs/03-Implementing-Conversation-And-Context-Management.md) — port `5402`
-4. [Implementing AI-Based Text Classification](Labs/04-Implementing-AI-Based-Text-Classification.md) — port `5403`
-5. [Implementing AI-Based Information Extraction](Labs/05-Implementing-AI-Based-Information-Extraction.md) — port `5404`
-6. [Implementing AI-Powered Document Summarization](Labs/06-Implementing-AI-Powered-Document-Summarization.md) — port `5405`
-7. [Implementing AI-Based Email Generation](Labs/07-Implementing-AI-Based-Email-Generation.md) — port `5406`
-8. [Implementing Image Understanding](Labs/08-Implementing-Image-Understanding.md) — port `5407`
-9. [Implementing AI-Based Business Data Analysis](Labs/09-Implementing-AI-Based-Business-Data-Analysis.md) — port `5408`
-10. [Implementing AI Response Validation](Labs/10-Implementing-AI-Response-Validation.md) — port `5409`
-11. [Implementing Multi-Provider AI Fallback](Labs/11-Implementing-Multi-Provider-AI-Fallback.md) — port `5410`
-12. [Implementing AI Rate Limiting and Resilience](Labs/12-Implementing-AI-Rate-Limiting-And-Resilience.md) — port `5411`
-13. [Testing AI-Powered Applications](Labs/13-Testing-AI-Powered-Applications.md) — `dotnet test`
+| Lab | The question it answers | What you compare |
+|---|---|---|
+| 1. [Building an AI-Powered Customer Support Application](Labs/01-Building-AI-Powered-Customer-Support-Application.md) | What are the parts of a support assistant? | Without and with company facts |
+| 2. [Implementing Prompt Templates](Labs/02-Implementing-Prompt-Templates.md) | How do I reuse a prompt? | Scattered strings and a template; version 1 and 2 |
+| 3. [Implementing Conversation and Context Management](Labs/03-Implementing-Conversation-And-Context-Management.md) | What should the model know now? | All facts and relevant facts; different budgets |
+| 4. [Implementing AI-Based Text Classification](Labs/04-Implementing-AI-Based-Text-Classification.md) | How do I sort texts into categories? | Keywords and AI; labels without and with descriptions |
+| 5. [Implementing AI-Based Information Extraction](Labs/05-Implementing-AI-Based-Information-Extraction.md) | How do I get facts out of a text? | Pattern and AI; invented and proven values |
+| 6. [Implementing AI-Powered Document Summarization](Labs/06-Implementing-AI-Powered-Document-Summarization.md) | How do I shorten a document well? | Vague and precise; different readers |
+| 7. [Implementing AI-Based Email Generation](Labs/07-Implementing-AI-Based-Email-Generation.md) | How do I draft safe emails? | Without and with facts; different tones |
+| 8. [Implementing Image Understanding](Labs/08-Implementing-Image-Understanding.md) | How do I use a photo in a program? | Open and narrow questions; description and data |
+| 9. [Implementing AI-Based Business Data Analysis](Labs/09-Implementing-AI-Based-Business-Data-Analysis.md) | Can AI analyse numbers? | AI and C# calculations; *what* and *why* |
+| 10. [Implementing AI Response Validation](Labs/10-Implementing-AI-Response-Validation.md) | Can I trust the answer? | Good and bad answers at four levels |
+| 11. [Implementing Multi-Provider AI Fallback](Labs/11-Implementing-Multi-Provider-AI-Fallback.md) | When do I use another provider? | Error types; without and with a circuit breaker |
+| 12. [Implementing AI Rate Limiting and Resilience](Labs/12-Implementing-AI-Rate-Limiting-And-Resilience.md) | How do I limit usage? | Four limiters; shared and per user |
+| 13. [Testing AI-Powered Applications](Labs/13-Testing-AI-Powered-Applications.md) | How do I test AI code? | Fake and real model; unit test and evaluation |
 
-## Variations and corner cases
-
-Every lab is independently executable. The documented run sends more than one happy-path request and prints the corner-case result. Typical cases include:
-
-- Two orders or two tickets, such as `ORD-1001` and a Contoso Cafe or Fabrikam Foods ticket
-- Empty question returns HTTP 400
-- Unknown order returns HTTP 404
-- Invented classification label is normalized to an allowed value
-- Invalid JSON extraction falls back to a safe parse
-- Missing document returns HTTP 404
-- Validation fallback returns known order facts
-- Invalid Groq key falls back to the next provider
-- Rate limit returns HTTP 429 after the window is exceeded
-- Tests cover an empty question and an unknown order
+All labs are console programs. Lab 13 is a test project that runs with `dotnet test`.
 
 ## Recommended learning sequence
 
-Follow the labs in the order listed above. Build the support application first, then add each enterprise capability as its own lab. Start SQL Server before Lab 01. Start Redis before Labs 03 and 12. Start Ollama when a lab uses local chat or vision. Run each lab with the happy-path request, then repeat the corner cases in the execution and verification sections.
+Labs 01 to 03 explain the basic pattern. Labs 04 to 09 are independent business tasks, so choose what you need. Do Labs 10 to 13 before you bring an AI feature to real users.
